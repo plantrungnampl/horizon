@@ -184,10 +184,21 @@ fn points_to(link: &Path, exe: &Path) -> bool {
         .is_ok_and(|b| !want.is_empty() && b.windows(want.len()).any(|w| w == want.as_slice()))
 }
 
+/// Whether `a` and `b` are the same file or folder however they were typed: either slash, a
+/// trailing one, `.` and `..`, relative to the current folder, any case, and for one that exists
+/// a short (8.3) name or a link to it ([`crate::setup_args::same_folder`]).
 fn same_path(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy()
-        .trim_end_matches('\\')
-        .eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches('\\'))
+    crate::setup_args::same_folder(&full_path(a), &full_path(b))
+}
+
+/// The path as Windows resolves it: the real one when it exists, else made absolute against the
+/// current folder (which also drops a trailing dot or space from a name, as Windows does).
+fn full_path(path: &Path) -> String {
+    fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Puts `src` at `dest`, as a self-update does (`backend::replace_binary`): a running `dest` can't
@@ -627,8 +638,10 @@ pub fn run_quiet() -> Option<i32> {
                 .position(|a| a == "--dir")
                 .and_then(|i| args.get(i + 1))
             {
+                // The registered folder even when its launcher was deleted by hand: setting up
+                // there again repairs that install rather than nesting a second one inside it.
                 options.dir = scripted_dir(
-                    installed().as_ref().map(|i| i.dir.as_path()),
+                    registered().as_ref().map(|i| i.dir.as_path()),
                     Path::new(dir),
                 );
             }
@@ -704,6 +717,44 @@ mod tests {
         remove_install_files(&dir, &mut left);
         assert!(left.is_empty(), "{left:?}");
         assert!(!dir.exists());
+    }
+
+    /// A `--dir` typed with `/`, a trailing slash, `.` or `..`, or relative to the current folder
+    /// still updates the install there instead of nesting a second one. The folder holds no
+    /// launcher, as when one was deleted by hand: only the registered folder is gone by.
+    #[test]
+    fn scripted_setup_finds_the_install_however_the_folder_is_typed() {
+        let temp = tempfile::tempdir().unwrap();
+        let custom = temp.path().join("horizon_launcher");
+        fs::create_dir(&custom).unwrap();
+        let slashes = custom.to_string_lossy().replace('\\', "/");
+        for typed in [
+            slashes.clone(),
+            format!("{slashes}/"),
+            format!("{slashes}/."),
+            format!("{slashes}/../horizon_launcher"),
+            slashes.to_uppercase(),
+        ] {
+            assert_eq!(
+                scripted_dir(Some(custom.as_path()), Path::new(&typed)),
+                custom,
+                "{typed}"
+            );
+        }
+        // Relative to the current folder (not created: the absolute path is enough).
+        let cwd = std::env::current_dir().unwrap();
+        let near = cwd.join("horizon_launcher_relative_test");
+        let again = scripted_dir(
+            Some(near.as_path()),
+            Path::new(r".\horizon_launcher_relative_test\"),
+        );
+        assert_eq!(again, near);
+        // Another folder still gets the standard one inside it.
+        let other = temp.path().join("other");
+        assert_eq!(
+            scripted_dir(Some(custom.as_path()), &other),
+            other.join(APP_NAME)
+        );
     }
 
     /// Only the installed launcher steps aside, not another program in the chosen folder.

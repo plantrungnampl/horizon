@@ -60,6 +60,55 @@ pub fn other_launcher_pids(tasklist_csv: &str, own: u32) -> Vec<u32> {
     pids
 }
 
+/// Whether two Windows paths name the same place, read as Windows reads them: either slash, any
+/// number of them, a trailing one, `.` and `..`, any case, and the `\\?\` and `\\?\UNC\` forms of
+/// the same path. Plain text: the caller makes relative paths absolute first
+/// (`installer::same_path`), else they only match each other.
+pub fn same_folder(a: &str, b: &str) -> bool {
+    windows_parts(a) == windows_parts(b)
+}
+
+/// The volume (`C:\`, `\\server\share\`, uppercase) and the names under it (lowercase), with `.`
+/// and `..` applied: `..` at the top of the volume stays there, as Windows does.
+fn windows_parts(path: &str) -> (String, Vec<String>) {
+    let path = path.replace('/', "\\");
+    let path = if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(&path).to_string()
+    };
+    let bytes = path.as_bytes();
+    let (volume, rest, rooted) = if let Some(unc) = path.strip_prefix(r"\\") {
+        let mut parts = unc.splitn(3, '\\');
+        let server = parts.next().unwrap_or_default();
+        let share = parts.next().unwrap_or_default();
+        let rest = parts.next().unwrap_or_default();
+        (format!(r"\\{server}\{share}"), rest, true)
+    } else if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        // `C:\x` and the drive-relative `C:x` are different places.
+        (
+            path[..2].to_string(),
+            &path[2..],
+            path[2..].starts_with('\\'),
+        )
+    } else {
+        (String::new(), path.as_str(), path.starts_with('\\'))
+    };
+    let mut names: Vec<String> = Vec::new();
+    for name in rest.split('\\') {
+        match name {
+            "" | "." => {}
+            ".." if names.last().is_some_and(|n| n != "..") => {
+                names.pop();
+            }
+            ".." if rooted => {}
+            name => names.push(name.to_lowercase()),
+        }
+    }
+    let volume = volume.to_uppercase() + if rooted { "\\" } else { "" };
+    (volume, names)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +199,41 @@ mod tests {
         let other = "\"horizon-launcher-setup.exe\",\"77\",\"Console\",\"1\",\"9 K\"\r\n\
             \"horizon-client.exe\",\"78\",\"Console\",\"1\",\"9 K\"\r\n";
         assert!(other_launcher_pids(other, 1).is_empty());
+    }
+
+    /// `setup --quiet --dir` typed any of these ways means the folder the wizard installed into.
+    #[test]
+    fn a_folder_is_the_same_however_it_is_typed() {
+        let wizard = r"C:\Games\horizon_launcher";
+        for typed in [
+            r"c:/games/horizon_launcher",
+            r"C:\Games\horizon_launcher\",
+            r"C:/Games/horizon_launcher/",
+            r"C:\\Games\\horizon_launcher",
+            r"C:\Games\.\horizon_launcher\.",
+            r"C:\Games\old\..\horizon_launcher",
+            r"C:\..\Games\horizon_launcher",
+            r"\\?\C:\Games\horizon_launcher",
+        ] {
+            assert!(same_folder(wizard, typed), "{typed}");
+        }
+        assert!(same_folder(r"\\?\UNC\nas\games\x", "//NAS/Games/x/"));
+        assert!(same_folder(r"D:\Trò chơi", r"d:\TRÒ CHƠI\"));
+        assert!(same_folder(r"D:\", "d:/"));
+        for other in [
+            r"D:\Games\horizon_launcher",
+            r"C:\Games",
+            r"C:\Games\horizon_launcher\Horizon Launcher",
+            r"C:\Games\horizon_launcher\..",
+            r"C:Games\horizon_launcher",
+            r"Games\horizon_launcher",
+            r"\\nas\games\horizon_launcher",
+        ] {
+            assert!(!same_folder(wizard, other), "{other}");
+        }
+        // Relative paths are left for the caller to resolve: `..` can't be dropped from them.
+        assert!(same_folder(r"..\x", "../x/"));
+        assert!(!same_folder(r"..\x", "x"));
+        assert!(!same_folder(r"\\nas\games", r"\\nas\other"));
     }
 }
