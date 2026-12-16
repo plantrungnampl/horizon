@@ -157,6 +157,10 @@ fn client_tick_post(&self, host: &mut dyn mod_api::ClientHost, _: &mut mod_api::
 The call returns `None` and plays nothing for an empty clip, a `start` past its end, a rate or channel count
 out of range, or more than 28 800 000 samples (ten minutes of mono at 48 kHz). Server code cannot call it.
 
+## A 360-degree capture of the world
+
+`ClientHost::panorama(PanoramaRequest::equirect("night/view.png", 1024))` looks all the way round from the player's eye and writes the result to `screenshots/panorama/night/view.png` in the game folder. The renderer draws six 90-degree cube faces as world views, one on each of six frames, into a target that is never shown, so the player sees no change and no frame stalls. The picture holds the world only: no HUD, hand, open screen, chat or overlay, and no mod GUI draw. `PanoramaFormat::Cube` writes six files instead, `view_south.png` to `view_down.png`. The call returns a ticket; poll `panorama_status(ticket)` for `Pending`, `Done(files)` or `Failed(reason)` (the last eight finished tickets are kept). It runs only while Agent Control is on and refuses, naming why, with `PanoramaRefusal::AgentControlOff`, `NoRenderer` (`--headless`), `NoWorld` (the title screen), `Busy` (one capture at a time), `Size` (16 to 4096 pixels a face) or `Path` (not a plain relative name).
+
 ## Showing another time or weather
 
 `sky_environment` lets a client mod show the local player another time of day or weather, for example noon
@@ -176,6 +180,21 @@ theirs, and nothing is sent. Rain and thunder count only in a dimension with wea
 keeps the level's value, and the others are clamped to 0..=1. The hook may run more than once a frame, so
 give the same answer each time. Only a client of a world (single player's included) asks it, never the game
 that ticks the world. NeoForge has no counterpart; Java mods change `ClientLevel` with a mixin.
+
+## Replacing the weather effects
+
+`tick_weather_effects` fires once per client tick before vanilla's per-tick weather effects (`ClientLevel.tickWeatherEffects`): rain splash particles around the camera, smoke where rain hits lava, magma blocks and lit campfires, and the ambient rain sound. It supplies the active `dimension`, `game_time`, `camera` position and `rain` level, and runs even when `rain` is `0.0` or Horizon's Weather option is off so a mod can drive its own weather. Return `Flow::Cancel` to skip vanilla's splash scan, particles and ambient rain sound for that tick (leaving the rain sound timer unchanged), and spawn replacement particles with `ClientHost::add_particle` or sounds with `ClientHost::play_local_sound`. The rain and snow columns drawn each frame are not affected; cancel `render_weather` for those.
+
+`render_weather` fires once a frame before vanilla's rain and snow columns are built (`WeatherEffectRenderer.render`) in a level that can have weather. It supplies the active `dimension`, `camera` position, frame `partial` tick and `rain` level, and also runs when dry or with Horizon's Weather option off. Return `Flow::Cancel` to skip the columns for that frame and draw your own precipitation, for example with `submit_custom_geometry`.
+
+## Replacing footstep sounds
+
+`entity_footstep` fires before the client plays a footstep for an entity (today the local player's own
+steps). The event names the `entity` and its `kind`, the block `pos` and `state` it steps on, the `sound`,
+`volume` and `pitch` the game is about to play (the block sound type's step with `sound_type` answers and
+vanilla's step volume factor applied), and the `muffled`, `sneaking` and `swimming` flags. Set `cancelled` to
+drop the vanilla step and play your own with `ClientHost::play_local_sound`, or leave it alone and play an
+extra layer. The amethyst chime and the swim and splash sounds are not affected. NeoForge has no counterpart.
 
 ## Pausing and stopping sounds by source
 

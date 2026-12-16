@@ -767,6 +767,7 @@ mod stubs {
     pub(super) struct PlayerRender<'a>(pub &'a ());
     pub(super) struct PosedParts;
     pub(super) struct HiddenParts;
+    #[derive(Clone)]
     pub(super) struct Command;
     pub(super) struct LifecycleContext;
     pub(super) struct Load(pub &'static str);
@@ -784,6 +785,8 @@ mod stubs {
 }
 
 mod api {
+    #[derive(Clone)]
+    pub struct ModPostEffect;
     #[derive(Clone, Copy)]
     #[non_exhaustive]
     pub struct FluidState {

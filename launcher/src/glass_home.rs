@@ -20,6 +20,14 @@ pub(super) const SIDE_BY_SIDE: f32 = 1200.;
 /// Under this window width the top bar's tabs tighten and Settings' sections go above the page.
 pub(super) const COMPACT: f32 = 1180.;
 
+/// Why Home's version chip carries the Outdated warning treatment.
+enum OutdatedChip {
+    /// Known earlier Minecraft version (e.g. `"26.3"`).
+    Minecraft(String),
+    /// Retained listed legacy release without Minecraft metadata in a grouped catalog.
+    Legacy,
+}
+
 /// The Version menu's state (Home's picker).
 #[derive(Default)]
 pub(super) struct PickerState {
@@ -83,6 +91,7 @@ impl Launcher {
                 .items_center()
                 .gap(px(10.))
                 .child(self.play_group(tag, prepared || java.is_some(), cx))
+                .children(self.version_chip(cx))
                 .children(Some(mods))
                 .children(self.folder_group(java.is_none(), cx))
                 .children(settings(self, cx))
@@ -100,6 +109,7 @@ impl Launcher {
                         .items_center()
                         .gap(px(10.))
                         .child(self.play_group(tag, prepared || java.is_some(), cx))
+                        .children(self.version_chip(cx))
                         .children(self.folder_group(java.is_none(), cx))
                         .children(settings(self, cx)),
                 )
@@ -125,6 +135,12 @@ impl Launcher {
                 3,
                 actions,
             ))
+            .children(self.prepare_notice(cx).map(|notice| notice.mt(px(12.))))
+            .children(
+                self.client_error
+                    .clone()
+                    .map(|error| play_notice(error, &self.theme).mt(px(12.))),
+            )
     }
 
     /// The edition switch over the rail, in the top bar where Horizon's mark was: Horizon's mark
@@ -242,7 +258,6 @@ impl Launcher {
             44.,
             FontWeight::SEMIBOLD,
         );
-        let version = self.version_chip(cx);
         let whats_new = self.whats_new_link(cx);
         div()
             .mt(px(16.))
@@ -250,7 +265,7 @@ impl Launcher {
             .items_center()
             .gap(px(16.))
             .min_w_0()
-            .child(
+            .child(keyboard(
                 div()
                     .id("home-instance-icon")
                     .cursor_pointer()
@@ -260,7 +275,8 @@ impl Launcher {
                         cx.notify();
                     }))
                     .child(self.glass_instance_icon(&instance, 56.)),
-            )
+                &self.theme,
+            ))
             .child(
                 div()
                     .id("home-title")
@@ -284,7 +300,6 @@ impl Launcher {
                     .flex_none()
                     .items_center()
                     .gap(px(8.))
-                    .children(version)
                     .children(whats_new),
             )
     }
@@ -338,22 +353,28 @@ impl Launcher {
                 }
             })
         });
-        let official = self.official_players.map(|count| {
-            link(
-                "official-players",
-                format!(
-                    "· {}",
-                    trf(
-                        "{count} on the official SMP",
-                        &[("count", &thousands(count))]
-                    )
-                ),
-            )
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.go(Page::Servers);
-                cx.notify();
-            }))
-        });
+        // The top-bar SMP pill already shows the live count when an official server is configured.
+        let official = self
+            .official_smp_address()
+            .is_none()
+            .then_some(self.official_players)
+            .flatten()
+            .map(|count| {
+                link(
+                    "official-players",
+                    format!(
+                        "· {}",
+                        trf(
+                            "{count} on the official SMP",
+                            &[("count", &thousands(count))]
+                        )
+                    ),
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.go(Page::Servers);
+                    cx.notify();
+                }))
+            });
         // A local unsigned developer base is said as such, with its trust warning.
         let developer = self
             .selected_instance()
@@ -362,7 +383,7 @@ impl Launcher {
                 horizon_launcher::developer_install::instance_status(tag, backend::is_prepared(tag))
             });
         // A soft dark scrim keeps the line readable over the brightest sky (a low sun, snow).
-        ui::text(15., FontWeight::NORMAL, ink::STRONG)
+        ui::tabular(ui::text(15., FontWeight::NORMAL, ink::STRONG))
             .mt(px(10.))
             .ml(px(-10.))
             .px(px(10.))
@@ -467,7 +488,7 @@ impl Launcher {
                 }
                 (_, true, _) => Some((
                     tr("Preparing").into(),
-                    horizon_launcher::mojang::progress().map(|(d, n)| d as f32 / n.max(1) as f32),
+                    home::download_progress().map(|(d, n)| d as f32 / n.max(1) as f32),
                 )),
                 (_, _, true) => Some((
                     self.play_step
@@ -580,8 +601,8 @@ impl Launcher {
                         }
                     } else if stop_pre_launch {
                         this.stop_pre_launch();
-                    } else if let Some(client) = &this.client {
-                        client.kill();
+                    } else {
+                        this.stop_client();
                     }
                     cx.notify();
                 }))
@@ -626,7 +647,6 @@ impl Launcher {
                 .child(label)
         };
         let busy_none = busy.is_none();
-        let passive_other = busy_none && other_game.is_some();
         let group = match busy {
             Some((label, progress)) => base
                 .bg(accent.opacity(0.35))
@@ -641,7 +661,7 @@ impl Launcher {
                         .bg(accent),
                 )
                 .child(
-                    div()
+                    ui::tabular(div())
                         .relative()
                         .flex()
                         .flex_1()
@@ -658,17 +678,17 @@ impl Launcher {
             None if is_selected_running => base
                 .bg(white(0.14))
                 .border_color(white(ui::edge::HOVER))
-                .child(
+                .child(keyboard_home_inside(
                     body(tr("Stop").into(), "stop")
                         .id("play")
+                        .rounded(px(radius::LARGE))
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            if let Some(client) = &this.client {
-                                client.kill();
-                            }
+                            this.stop_client();
                             cx.notify();
                         })),
-                ),
+                    glyph,
+                )),
             None if other_game.is_some() => {
                 let (phase, label, _) = other_game.unwrap();
                 let dot_tone = match phase {
@@ -719,7 +739,7 @@ impl Launcher {
                 } else {
                     (ready, owner)
                 };
-                let press = play_press(ready, owner, false);
+                let press = play_press(ready, owner, self.pending_build_import.is_some());
                 let build_first =
                     needs_build && update.is_none() && matches!(press, PlayPress::Play);
                 let (label, icon) = match &update {
@@ -734,6 +754,10 @@ impl Launcher {
                 let main = match (&update, press) {
                     (None, PlayPress::Play) if build_first => {
                         main.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if this.play_blocked_by_migration() {
+                                cx.notify();
+                                return;
+                            }
                             this.play_after_build = this.selected_instance().map(|i| i.id.clone());
                             if this.settings.native_mods_allowed_at.is_some() {
                                 this.build_native();
@@ -766,11 +790,7 @@ impl Launcher {
                     (None, PlayPress::PrepareThenPlay) => {
                         main.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.picker.open = false;
-                            this.play_when_prepared = this
-                                .selected()
-                                .cloned()
-                                .zip(this.selected_instance().map(|i| i.id.clone()));
-                            this.prepare(backend::MinecraftFrom::Install);
+                            this.prepare_and_play();
                             cx.notify();
                         }))
                     }
@@ -816,7 +836,10 @@ impl Launcher {
                         },
                     ]))
                     .text_color(on_accent)
-                    .child(main)
+                    .child(keyboard_home_inside(
+                        main.rounded(px(radius::LARGE)),
+                        on_accent,
+                    ))
                     .child(ui::sheen(&SharedString::from("play")))
             }
         };
@@ -854,14 +877,12 @@ impl Launcher {
                 })
                 .active(|s| s.opacity(0.92).shadow(Vec::new()))
             });
-        let (group, more) = if passive_other {
-            (group, keyboard(more, &t))
-        } else {
-            (keyboard(group, &t), more)
-        };
+        // Play and its menu are each pressed on their own, so each takes the focus; the group,
+        // which presses nothing, doesn't.
+        let more = keyboard(more, &t);
         let mut wrap = div().relative().child(group.child(more));
         if open {
-            let locked = any_game_active || !busy_none;
+            let locked = any_game_active || !busy_none || self.pending_build_import.is_some();
             let mut items: Vec<(&'static str, SharedString, String, bool, PlayItem)> = Vec::new();
             if !tag.is_empty() {
                 let version = backend::game_version(tag);
@@ -977,19 +998,155 @@ impl Launcher {
         )
     }
 
-    /// What the instance plays, at the title's right: "Latest version", "Nov 11 update",
-    /// "26.3 · Fabric 0.17". Its versions are in instance settings, which a click opens on
-    /// Installation.
+    /// A Horizon instance's Minecraft version label (`"26.4 · Latest"` or `"26.3 · Dec 13"`) and,
+    /// when it plays an outdated build (an earlier Minecraft version or a listed legacy untagged
+    /// release in a grouped catalog), the warning reason.
+    fn minecraft_chip(
+        &self,
+        instance: &horizon_launcher::instances::Instance,
+    ) -> Option<(String, Option<OutdatedChip>)> {
+        if instance.java.is_some() {
+            return None;
+        }
+        let Load::Ready(releases) = &self.releases else {
+            return None;
+        };
+        let newest = releases
+            .iter()
+            .find(|r| r.nightly.is_some() && !r.prerelease);
+        let tag = instance
+            .version
+            .as_deref()
+            .or_else(|| self.version_of(instance).map(String::as_str))
+            .or_else(|| newest.map(|r| r.tag.as_str()))?;
+        let grouped = horizon_launcher::version_groups::groups(releases);
+        let build = releases.iter().find(|r| r.tag == tag);
+        if let Some(minecraft) = self.minecraft_of_tag(tag) {
+            let when = match build {
+                Some(build) if newest.is_some_and(|n| n.tag == build.tag) => {
+                    tr("Latest").to_string()
+                }
+                Some(build) => glass_versions::published(&build.date, ""),
+                None => horizon_launcher::nightly::published(tag)
+                    .map(|(date, _)| glass_versions::published(&date, ""))
+                    .unwrap_or_else(|| self.version_label(tag)),
+            };
+            let outdated = grouped
+                .as_ref()
+                .filter(|g| g.current.minecraft != minecraft)
+                .map(|_| OutdatedChip::Minecraft(minecraft.to_owned()));
+            return Some((format!("{minecraft} · {when}"), outdated));
+        }
+        if grouped.is_some() && build.is_some() {
+            return Some((self.sheet_version(instance), Some(OutdatedChip::Legacy)));
+        }
+        None
+    }
+
+    /// What the instance plays, beside Play: "26.4 · Latest", "26.3 · Dec 6" (the Minecraft version
+    /// and, unless it is the newest build, the day its build came out), else "Latest version",
+    /// "Nov 11 update" or "26.3 · Fabric 0.17". When pinned to an outdated Minecraft version, styles
+    /// the button with a clear warning accent and an `Outdated` badge so players never forget.
     fn version_chip(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let instance = self.selected_instance()?.clone();
-        let label = self.sheet_version(&instance);
-        Some(
+        let (label, outdated_chip) = match self.minecraft_chip(&instance) {
+            Some((label, outdated)) => (label, outdated),
+            None => (self.sheet_version(&instance), None),
+        };
+        let button = if let Some(outdated_reason) = outdated_chip {
+            let tip = match outdated_reason {
+                OutdatedChip::Minecraft(mc_ver) => trf(
+                    "Minecraft {version} is outdated and no longer supported. Change the version in instance settings.",
+                    &[("version", &mc_ver)],
+                ),
+                OutdatedChip::Legacy => format!(
+                    "{} — {}",
+                    tr("Outdated · Unsupported"),
+                    tr("Change the version in instance settings"),
+                ),
+            };
+            let id = SharedString::from("home-version");
+            let warn = ui::warn();
+            let danger = ui::danger();
+            track_hover(
+                div()
+                    .id(id.clone())
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(9.))
+                    .h(px(TALL))
+                    .pl(px(14.))
+                    .pr(px(14.))
+                    .rounded(px(radius::CONTROL))
+                    .overflow_hidden()
+                    .bg(danger.opacity(0.20))
+                    .border_1()
+                    .border_color(warn.opacity(0.85))
+                    .cursor_pointer()
+                    .font_family(horizon_theme::glass::FONT)
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(white(ink::FULL))
+                    .active(|s| s.bg(danger.opacity(0.30)))
+                    .shadow(ui::glows(vec![
+                        gpui::BoxShadow {
+                            color: warn.opacity(0.22),
+                            offset: gpui::point(px(0.), px(1.)),
+                            blur_radius: px(0.),
+                            spread_radius: px(0.),
+                            inset: true,
+                        },
+                        gpui::BoxShadow {
+                            color: warn.opacity(0.42),
+                            offset: gpui::point(px(0.), px(4.)),
+                            blur_radius: px(18.),
+                            spread_radius: px(-6.),
+                            inset: false,
+                        },
+                    ]))
+                    .child(ui::hover_edge(&id, radius::CONTROL, 0.06, true))
+                    .child(ui::sheen(&id))
+                    .child(ui::icon("information-circle", 18., warn).relative())
+                    .child(div().relative().child(label))
+                    .child(div().relative().child(glass_versions::outdated_tag()))
+                    .tooltip(ui::tip(tip)),
+                id,
+            )
+        } else {
+            // Picking the Minecraft version matters now (#23669): an accent edge with a soft glow,
+            // and Play's sheen under the pointer, so it reads as the next thing to look at after Play.
+            let accent = ui::color(self.look.accent);
             hero_button("home-version", "package-01", label.into())
+                .h(px(TALL))
+                .overflow_hidden()
+                .border_color(accent.opacity(0.8))
+                .shadow(ui::glows(vec![
+                    gpui::BoxShadow {
+                        color: white(0.14),
+                        offset: gpui::point(px(0.), px(1.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(0.),
+                        inset: true,
+                    },
+                    gpui::BoxShadow {
+                        color: accent.opacity(0.35),
+                        offset: gpui::point(px(0.), px(4.)),
+                        blur_radius: px(18.),
+                        spread_radius: px(-6.),
+                        inset: false,
+                    },
+                ]))
+                .child(ui::sheen(&SharedString::from("home-version")))
                 .tooltip(ui::tip(tr("Change the version in instance settings")))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.open_instance_sheet(instance.clone(), glass_sheet::SheetTab::Installation);
-                    cx.notify();
-                })),
+        };
+        Some(
+            button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.open_instance_sheet(instance.clone(), glass_sheet::SheetTab::Installation);
+                cx.notify();
+            })),
         )
     }
 
@@ -1048,7 +1205,7 @@ impl Launcher {
                 ui::edge::REST
             }))
             .child(ui::back_edge(radius::LARGE, 0.05, true))
-            .child(
+            .child(keyboard(
                 div()
                     .id("home-folder")
                     .relative()
@@ -1064,7 +1221,8 @@ impl Launcher {
                         let _ = std::fs::create_dir_all(&opener);
                         crate::glass_toast::open(cx, &opener);
                     }),
-            )
+                &t,
+            ))
             .when(open || self.folder_hovered, |d| d.child(more))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 this.folder_hovered = *hovered;
@@ -1159,6 +1317,7 @@ impl Launcher {
         let field = div()
             .id("friend-code")
             .track_focus(&self.friend_focus)
+            .child(crate::pad_nav::field(&self.friend_focus))
             .flex()
             .items_center()
             .size_full()
@@ -1241,6 +1400,43 @@ impl Launcher {
             )
             .child(div().absolute().right(px(8.)).top(px(8.)).child(join))
     }
+}
+
+pub(super) fn play_notice(message: String, t: &Theme) -> Div {
+    let copied = message.clone();
+    crate::glass::plate(radius::PANEL)
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .p(px(16.))
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(10.))
+                .child(ui::icon("information-circle", 18., ui::danger()))
+                .child(
+                    ui::text(14., FontWeight::NORMAL, ink::FULL)
+                        .flex_1()
+                        .min_w_0()
+                        .debug_selector(|| "home-play-notice-message".into())
+                        .child(message),
+                ),
+        )
+        .child(
+            div().flex().child(
+                ui::button(
+                    notice_copy_id(&copied).into(),
+                    tr("Copy error").to_string().into(),
+                    crate::Kind::Ghost,
+                    t,
+                )
+                .debug_selector(|| "home-play-notice-copy".into())
+                .on_click(move |_, _, cx| {
+                    copy_to_clipboard(cx, gpui::ClipboardItem::new_string(copied.clone()));
+                }),
+            ),
+        )
 }
 
 /// Right padding for the invite code text field. In English ("Join"), the button is ~58 px wide,
@@ -1369,6 +1565,53 @@ fn wait_for_mod_scan(running: bool, pending: bool) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    async fn play_notice_wraps_long_errors(cx: &mut gpui::TestAppContext) {
+        struct ErrorNotice;
+
+        impl Render for ErrorNotice {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(300.)).child(play_notice(
+                    "Could not read the instance settings. Check the file permissions and retry saving your settings.".into(),
+                    &Theme::for_appearance(
+                        backend::Appearance::Dark,
+                        horizon_launcher::themes::Accent::VIOLET,
+                        gpui::WindowAppearance::Dark,
+                    ),
+                ))
+            }
+        }
+
+        let (_, window) = cx.add_window_view(|_, _| ErrorNotice);
+        let message = window.debug_bounds("home-play-notice-message").unwrap();
+        assert!(message.right() <= px(300.));
+        assert!(message.size.height > px(20.), "the error wraps");
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    async fn play_notice_offers_a_copy_error_button(cx: &mut gpui::TestAppContext) {
+        struct ErrorNotice;
+
+        impl Render for ErrorNotice {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(300.)).child(play_notice(
+                    "Could not read the instance settings.".into(),
+                    &Theme::for_appearance(
+                        backend::Appearance::Dark,
+                        horizon_launcher::themes::Accent::VIOLET,
+                        gpui::WindowAppearance::Dark,
+                    ),
+                ))
+            }
+        }
+
+        let (_, window) = cx.add_window_view(|_, _| ErrorNotice);
+        let copy = window.debug_bounds("home-play-notice-copy").unwrap();
+        assert!(copy.size.width > px(0.) && copy.size.height > px(0.));
+    }
+
     #[test]
     fn a_pending_scan_delays_play_but_keeps_stop_available() {
         assert!(wait_for_mod_scan(false, true));
@@ -1451,6 +1694,10 @@ mod tests {
     }
 
     #[test]
+    /// Right padding for the invite code text field. In English ("Join"), the button is ~58 px wide,
+    /// so 84 px leaves a clean margin from the button placed at right: 8 px. In locales with longer
+    /// labels (French "Rejoindre", German "Beitreten", Ukrainian "Приєднатися"), the button is wider;
+    /// expand the field's padding so the button never overlaps the entered text or placeholder (#9507).
     fn friend_code_padding_right_clears_localized_join_button() {
         for label in [
             "Join",

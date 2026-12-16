@@ -163,10 +163,12 @@ class ParityRunnerTests(unittest.TestCase):
         old = [*parity.artifacts_of(["cargo", "build", "--release", "-p", "horizon-world", "--example", "world_probe"]),
                *parity.artifacts_of(["cargo", "build", "--profile", "release", "--bin", "horizon-parity"]),
                ["bin", "horizon-client", "release", ["-p", "horizon-game"], False]]
-        new = [*parity.artifacts_of(["cargo", "build", "--profile", "fast", "-p", "horizon-world", "--example", "world_probe"]),
-               *parity.artifacts_of(["cargo", "build", "--profile", "fast", "--bin", "horizon-parity"]),
-               *parity.artifacts_of(fast_bins.command("horizon-client"))]
-        self.assertEqual(parity.prebuild_commands(old, packages), parity.prebuild_commands(new, packages))
+        self.assertEqual(parity.prebuild_commands(old, packages), [
+            ["cargo", "build", "--locked", "--profile", "fast", "--bin", "horizon-parity"],
+            ["cargo", "build", "--locked", "--profile", "fast", "-p", "horizon-game", "-p", "horizon-client-lib",
+             "-p", "horizon-server", "-p", "horizon-official", "-p", "horizon-relay", "--bin", "horizon-client"],
+            ["cargo", "build", "--locked", "--profile", "fast", "-p", "horizon-world", "--example", "world_probe"],
+        ])
         tests = [parity.test_selection(["cargo", "test", flag, "-p", "horizon-world", "--lib"])
                  for flag in ("--release", "-r")]
         tests.append(["--profile", "release", "-p", "horizon-world", "--lib"])
@@ -321,22 +323,34 @@ class ParityRunnerTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "process groups and signals")
     def test_a_second_signal_hurries_the_watchdogs_group_stop(self):
         # The limit fires; Cargo dies on SIGTERM, its child (stderr closed, SIGTERM ignored) lives on into the
-        # watchdog's grace, the normal 10 s. A first SIGTERM to parity.py starts its own cleanup, which waits for the
-        # watchdog; a second one ends the cleanup at once, not when the grace ends, and the child is gone. (That the
-        # watchdog's own group stop is hurried is tested in test_compile_lock.)
+        # watchdog's grace. A first SIGTERM to parity.py starts its own cleanup, which waits for the
+        # watchdog; a second one, once that cleanup is waiting, ends it at once, not when the grace ends,
+        # and the child is gone. (That the watchdog's own group stop is hurried is tested in
+        # test_compile_lock.) The grace is lengthened here so a shared machine's scheduling delays stay far
+        # from it: what is checked is that the second signal ends the wait, not how fast the machine is.
         folder = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, folder, True)
         pid_file = folder / "child.pid"
+        waiting_file = folder / "waiting"
         child = ("import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); os.close(2); "
-                 f"open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)")
-        cargo = f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(60)"
+                 f"open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(120)")
+        cargo = f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(120)"
         script = textwrap.dedent(f"""
-            import sys
+            import sys, threading
             from unittest import mock
             sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})
             from tools import parity
             parity.exit_on_termination()
             assert parity.compile_lock.GRACE == 10
+            parity.compile_lock.GRACE = 60  # the second signal, not the grace, must end the wait
+            waiting_file = {str(waiting_file)!r}
+            enter = parity.compile_lock.Hurry.__enter__
+            def enter_and_note(self):
+                result = enter(self)
+                if threading.current_thread() is threading.main_thread():
+                    open(waiting_file, "w").close()
+                return result
+            parity.compile_lock.Hurry.__enter__ = enter_and_note
             parity.PREBUILD_LIMIT = {{"main": 1}}
             with mock.patch.object(parity, "target_packages", return_value={{}}), \\
                     mock.patch.object(parity, "prebuild_commands", return_value=[[sys.executable, "-c", {cargo!r}]]), \\
@@ -352,14 +366,20 @@ class ParityRunnerTests(unittest.TestCase):
                 break
             time.sleep(0.1)
         pid = int(pid_file.read_text())
-        time.sleep(2)  # past the 1 s limit: the watchdog is about 1 s into its 10 s grace
+        time.sleep(2)  # past the 1 s limit: the watchdog is in its grace
         process.send_signal(signal.SIGTERM)
-        time.sleep(0.5)
+        # The cleanup waits for the watchdog only once it is in Hurry, where a second signal sets the
+        # escalation instead of interrupting it: wait for that rather than guessing a delay.
+        for _ in range(300):
+            if waiting_file.exists():
+                break
+            time.sleep(0.1)
+        self.assertTrue(waiting_file.exists(), "the cleanup never waited on the watchdog")
         second = time.monotonic()
         process.send_signal(signal.SIGTERM)
-        self.assertEqual(process.wait(timeout=30), 128 + signal.SIGTERM)
-        # Without the second signal reaching the watchdog, the exit would come ~8.5 s later, at the grace's end.
-        self.assertLess(time.monotonic() - second, 4)
+        self.assertEqual(process.wait(timeout=120), 128 + signal.SIGTERM)
+        # Without the second signal reaching the watchdog, the exit would come at the grace's end, 60 s on.
+        self.assertLess(time.monotonic() - second, 30)
         from tests.test_compile_lock import process_gone
         gone = process_gone(pid)
         if not gone:
@@ -588,15 +608,16 @@ class ParityRunnerTests(unittest.TestCase):
         lines = ["cargo 1/3: dev one: Ns, 0 crates compiled", f"cargo 1/3 {cache}",
                  "cargo 2/3: dev none: Ns, 0 crates compiled", f"cargo 2/3 {cache}",
                  "cargo 3/3: dev three: Ns, 0 crates compiled", f"cargo 3/3 {cache}"]
-        self.assertEqual([untimed(line) for line in
-                          (folder / "prebuild-calls.txt").read_text(encoding="utf-8").splitlines()], lines)
+        *calls, disk = (folder / "prebuild-calls.txt").read_text(encoding="utf-8").splitlines()
+        self.assertEqual([untimed(line) for line in calls], lines)
+        self.assertRegex(disk, r"^disk after the prebuild: \d+\.\d GB free of \d+\.\d GB$", "no build folder yet: no size line")
         printed = self.printed(events)
         self.assertEqual([line for line in printed if "--timings" in line], [])
         self.assertEqual([line.strip() for line in printed if line.strip() in lines], lines)
         missing, = [line for line in printed if "prebuild timings" in line]
         self.assertTrue(missing.startswith("  prebuild timings: no report kept for cargo 2/3 ("), missing)
-        # The text file and the cap come after the compile turn.
-        self.assertEqual(events[-2:], [("released",), ("finish",)])
+        # The disk line, the text file and the cap come after the compile turn.
+        self.assertEqual(events[-3:], [("released",), ("print", f"  {disk}"), ("finish",)])
 
     def test_only_a_fresh_regular_report_within_the_cap_is_kept(self):
         def stale(target, state):
@@ -840,8 +861,8 @@ class ParityRunnerTests(unittest.TestCase):
                 (target / name).mkdir(parents=True)
                 (target / name / "unit").write_bytes(b"x" * size)
             (target / "CACHEDIR.TAG").write_text("tag")  # a file at the top: not a folder of its own
-            if hasattr(os, "symlink"):
-                os.symlink(target / "fast", target / "linked")  # a link is never followed or counted
+            from tests.symlinks import symlink_or_skip
+            symlink_or_skip(target / "linked", target / "fast", target_is_directory=True)  # a link is never followed or counted
             (target / "my-experiment").mkdir()  # not a cargo profile: its name stays out of the public report
             (target / "my-experiment" / "unit").write_bytes(b"x" * 50_000)
             sizes = parity.target_sizes(target)
@@ -853,6 +874,9 @@ class ParityRunnerTests(unittest.TestCase):
         self.assertEqual(parity.describe_target_sizes({"debug": 1 << 20, "fast": 3 << 20}),
                          "build folder after the prebuild: 4.0 GB (fast 3.0 GB, debug 1.0 GB)")
         self.assertIsNone(parity.report(lambda: parity.describe_target_sizes({})), "no folder yet: no line")
+        usage = mock.patch.object(parity.shutil, "disk_usage", return_value=SimpleNamespace(total=500 << 30, used=0, free=37 << 29))
+        with usage:
+            self.assertEqual(parity.describe_free_disk(Path("target")), "disk after the prebuild: 18.5 GB free of 500.0 GB")
 
     def test_the_build_folder_is_measured_only_after_a_normal_prebuild(self):
         measured = []
@@ -871,15 +895,17 @@ class ParityRunnerTests(unittest.TestCase):
             (built, _), _, _, state, _ = self.prebuild_with_fake_cargo(["one"], prepare=built_folder)
             self.assertTrue(built)
             folder, = state.iterdir()
-            self.assertIn("build folder after the prebuild: 0.0 GB (fast 0.0 GB)",
+            self.assertIn("build folder after the prebuild: 0.0 GB (fast 0.0 GB)\ndisk after the prebuild: ",
                           (folder / "prebuild-calls.txt").read_text(encoding="utf-8"))
-        # A du that times out leaves the line out, and the reports still publish.
+        # A du that times out leaves its line out, and the reports still publish.
         timeout = mock.patch.object(parity, "target_sizes", side_effect=subprocess.TimeoutExpired("du", 30))
         (built, _), _, _, state, _ = self.prebuild_with_fake_cargo(["one"], prepare=built_folder, patches=[timeout])
         self.assertTrue(built)
         folder, = state.iterdir()
         self.assertEqual(sorted(path.name for path in folder.iterdir()), ["cargo-01.html", "prebuild-calls.txt"])
-        self.assertNotIn("build folder", (folder / "prebuild-calls.txt").read_text(encoding="utf-8"))
+        calls = (folder / "prebuild-calls.txt").read_text(encoding="utf-8")
+        self.assertNotIn("build folder", calls)
+        self.assertIn("disk after the prebuild: ", calls)
 
     def test_a_collection_that_cannot_be_finished_publishes_nothing(self):
         failures = {"the cap": ({}, mock.patch.object(parity.PrebuildTimings, "size",
@@ -1072,12 +1098,30 @@ class ParityRunnerTests(unittest.TestCase):
         self.assertEqual(parity.split_known_failing(results, {"datafix#1": "#2: paths"})[:2],
                          (["crafter", "mace"], ["datafix#1"]))
         self.assertEqual(parity.split_known_failing(results, {"datafix#2": "#2: paths"})[2], ["datafix#2"])
-        self.assertEqual(parity.known_failing({}), {})
+        # With no list of a caller's own, the differences registry's known-failing entries are the list.
+        self.assertEqual(set(parity.known_failing({})),
+                         {"block_removal", "crafter", "datafix", "dragon_render", "portal_cooldown",
+                          "save_roundtrip", "seed_sync", "server_resource_pack"})
 
     def test_named_only_harnesses_are_listed_from_the_host_config(self):
         self.assertEqual(parity.named_only({"named_only": {"lan_integration": "slow"}}), {"lan_integration": "slow"})
         self.assertEqual(parity.named_only({}), {})
         self.assertIn("lan_integration", parity.named_only(parity.host_config()))
+
+    def test_deep_harnesses_stay_out_of_the_automatic_selection(self):
+        with mock.patch.dict(parity.TIERS, {"deep_tick": "deep", "food": None}, clear=True):
+            # The default, --changed and --failed runs leave the deep tier out.
+            self.assertEqual(parity.keep_deep(["deep_tick", "food"], explicit=False, deep=False),
+                             (["food"], ["deep_tick"]))
+            # Naming it, --deep, and --all (the nightly audit) run it.
+            self.assertEqual(parity.keep_deep(["deep_tick"], explicit=True, deep=False), (["deep_tick"], []))
+            self.assertEqual(parity.keep_deep(["deep_tick"], explicit=False, deep=True), (["deep_tick"], []))
+
+    def test_a_deep_harness_is_marked_in_its_source(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "test_soak_parity.py"
+            path.write_text("PARITY_TIER = 'deep'\n")
+            self.assertEqual(parity.harness_settings(path), {"PARITY_TIER": "deep"})
 
     def test_a_pass_from_another_worktree_counts_only_for_the_same_content(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -2418,10 +2462,11 @@ class KnownFlakyTests(unittest.TestCase):
             results, _ = parity.run(scripts, state, None, "env", [executor], True, rounds, flaky)
         return results, executor.started
 
-    def test_a_known_flaky_failure_runs_once_more_from_scratch_and_says_so(self):
+    def test_a_known_flaky_failure_stays_failed_and_runs_a_diagnostic_retry(self):
         results, started = self.run_harnesses({"dedicated_server": ["fail", "pass"]}, {"dedicated_server": "timer"})
-        self.assertEqual(results["dedicated_server"]["status"], "pass")
+        self.assertEqual(results["dedicated_server"]["status"], "fail")
         self.assertEqual(results["dedicated_server"]["retried"], "known flaky")
+        self.assertEqual(results["dedicated_server"]["retry_status"], "pass")
         # The first run reused oracle results; a known flaky harness doesn't lose that by flaking.
         self.assertTrue(results["dedicated_server"]["oracle_reuse"])
         self.assertEqual(started, [("dedicated_server", True), ("dedicated_server", False)])
@@ -2429,11 +2474,13 @@ class KnownFlakyTests(unittest.TestCase):
     def test_only_once(self):
         results, started = self.run_harnesses({"dedicated_server": ["fail", "fail"]}, {"dedicated_server": "timer"})
         self.assertEqual(results["dedicated_server"]["status"], "fail")
+        self.assertEqual(results["dedicated_server"]["retry_status"], "fail")
         self.assertEqual(len(started), 2)
 
-    def test_other_harnesses_keep_only_the_reused_oracle_retry(self):
+    def test_reused_oracle_failure_stays_failed_and_clears_reuse_when_fresh_rerun_passes(self):
         results, started = self.run_harnesses({"food": ["fail", "pass"]}, {"dedicated_server": "timer"})
-        self.assertEqual((results["food"]["status"], results["food"]["retried"]), ("pass", "reused oracle results"))
+        self.assertEqual((results["food"]["status"], results["food"]["retried"], results["food"]["retry_status"]),
+                         ("fail", "reused oracle results", "pass"))
         self.assertEqual(started, [("food", True), ("food", False)])
         self.assertFalse(results["food"]["oracle_reuse"])
 
@@ -2449,6 +2496,7 @@ class KnownFlakyTests(unittest.TestCase):
                 (Path(tmp) / "logs/food.log").write_text("the first run")
                 state = {"harnesses": {"food": {"status": "pass", "oracle_reuse": True}}}
                 results, _ = parity.run({"food": ["fail", "pass"]}, state, None, "env", [FakeExecutor()], True)
+                self.assertEqual(results["food"]["status"], "fail")
                 self.assertEqual(results["food"]["retried"], "reused oracle results")
                 self.assertEqual(sorted(path.name for path in (Path(tmp) / "logs").iterdir()), logs)
 
@@ -2462,11 +2510,18 @@ class KnownFlakyTests(unittest.TestCase):
             summary = Path(tmp) / "summary.md"
             with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}), \
                     mock.patch("builtins.print"):
-                parity.report_retries({"dedicated_server": {"status": "pass", "retried": "known flaky"},
-                                       "food": {"status": "pass"}}, {"dedicated_server": "timer"})
+                parity.report_retries(
+                    {"dedicated_server": {"status": "fail", "retried": "known flaky", "retry_status": "pass"},
+                     "food": {"status": "fail", "retried": "reused oracle results", "retry_status": "pass"},
+                     "light": {"status": "pass"}},
+                    {"dedicated_server": "timer"},
+                )
             text = summary.read_text()
-        self.assertIn("RETRIED dedicated_server: failed, then passed on its one retry (known flaky: timer", text)
-        self.assertNotIn("food", text)
+        self.assertIn("RETRIED dedicated_server: failed, then passed on its diagnostic rerun (counts as failed; "
+                      "known flaky: timer", text)
+        self.assertIn("RETRIED food: failed, then passed on its diagnostic rerun (counts as failed; "
+                      "its first run reused oracle results; it no longer reuses them)", text)
+        self.assertNotIn("light", text)
 
     def test_the_known_flaky_list_has_a_reason_per_harness(self):
         flaky = parity.known_flaky(parity.host_config())

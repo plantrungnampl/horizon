@@ -307,8 +307,10 @@ class SdkAssetTests(unittest.TestCase):
 
     def pack(self, out: Path, dist: Path) -> None:
         def run(command, **kwargs):
-            self.assertEqual(command[-3:], ["surface", str(prebuilt_game.ROOT), str(dist / "surface.json")])
+            self.assertEqual(command[-5:], ["surface", str(prebuilt_game.ROOT), str(dist / "surface.json"),
+                                            "--calls", str(dist / "calls.json")])
             (dist / "surface.json").write_text('{"hash": "ab"}')
+            (dist / "calls.json").write_text('{"schema": 1}')
         with patch.object(prebuilt_game, "head", return_value=COMMIT), patch.object(prebuilt_game, "run", side_effect=run):
             prebuilt_game.pack(out, dist, stage_tool=Path("horizon-stage"))
 
@@ -325,9 +327,10 @@ class SdkAssetTests(unittest.TestCase):
                 with patch.object(sys, "platform", "linux"):
                     self.pack(out, dist)
                 names = sorted(path.name for path in dist.iterdir())
-                self.assertEqual(names, ["api-x86_64-unknown-linux-gnu-server.tar.xz", "build-data.tar.xz",
-                                         "engine-x86_64-unknown-linux-gnu-server.tar.xz",
-                                         "runtime-x86_64-unknown-linux-gnu-server.tar.xz", "surface.json"])
+                self.assertEqual(names, sorted(["api-x86_64-unknown-linux-gnu-server.tar.xz", "build-data.tar.xz",
+                                                "engine-x86_64-unknown-linux-gnu-server.tar.xz",
+                                                "runtime-x86_64-unknown-linux-gnu-server.tar.xz", "surface.json",
+                                                "calls.json"]))
                 with tarfile.open(dist / "build-data.tar.xz") as tar:
                     self.assertEqual(tar.getnames(), [".", "./functions.json", "./internals.json", "./loops.json",
                                                       "./points.json"])
@@ -453,7 +456,7 @@ class SdkAssetTests(unittest.TestCase):
             prebuilt_game.gather(legs, root / "dist")
             self.assertEqual(sorted(path.name for path in (root / "dist").iterdir()), sorted(
                 [f"{kind}-x86_64-unknown-linux-gnu{suffix}.tar.xz" for kind in ("api", "engine", "runtime")
-                 for suffix in ("", "-server")] + ["build-data.tar.xz", "surface.json"]))
+                 for suffix in ("", "-server")] + ["build-data.tar.xz", "surface.json", "calls.json"]))
 
             def refused(why, change):
                 broken = root / "broken"
@@ -475,6 +478,7 @@ class SdkAssetTests(unittest.TestCase):
                 prebuilt_game.tar_xz(folder, prebuilt_game.tree(folder), leg / archive)
 
             refused("surface.json differs", lambda leg: (leg / "surface.json").write_text('{"hash": "cd"}'))
+            refused("calls.json differs", lambda leg: (leg / "calls.json").write_text('{"schema": 2}'))
             refused("points.json differ",
                     lambda leg: repack(leg, "build-data.tar.xz", prebuilt_game.POINTS, "{}"))
             # The package's own copy, in the api slice, is checked too.
@@ -677,6 +681,8 @@ class AllocatorSelectionTests(unittest.TestCase):
                 commands = []
                 with patch.object(prebuilt_game, "extern_args", side_effect=lambda _, crate: ["--extern", crate]), \
                      patch.object(prebuilt_game, "dylib", return_value=Path("host.dll")), \
+                     patch.object(prebuilt_game, "icon_object", return_value=Path("icon.o")), \
+                     patch.object(prebuilt_game, "icon_count", return_value=1), \
                      patch.object(prebuilt_game, "run", side_effect=lambda command, **_: commands.append(command)):
                     prebuilt_game.api_route(out, [], link if official else None)
                 [command] = commands
@@ -686,6 +692,45 @@ class AllocatorSelectionTests(unittest.TestCase):
                     self.assertEqual(command[command.index("--cfg") + 1], "horizon_official")
                     self.assertIn(f"horizon_official={link / 'libhorizon_official-0123.rlib'}", command)
                     self.assertIn(f"dependency={link}", command)
+
+
+class ExecutableIconTests(unittest.TestCase):
+    """#24932: Windows' task bar shows the icon in the executable, which no build script gives this one."""
+
+    def link(self, platform: str, icons: int) -> list[str]:
+        out = Path(self.enterContext(tempfile.TemporaryDirectory())) / "out"
+        (out / "deps").mkdir(parents=True)
+        commands = []
+        with patch.object(prebuilt_game.sys, "platform", platform), \
+             patch.object(prebuilt_game, "extern_args", return_value=[]), \
+             patch.object(prebuilt_game, "dylib", return_value=Path("host.dll")), \
+             patch.object(prebuilt_game, "icon_object", return_value=Path("icon.o")), \
+             patch.object(prebuilt_game, "icon_count", return_value=icons), \
+             patch.object(prebuilt_game, "run", side_effect=lambda command, **_: commands.append(command)):
+            prebuilt_game.api_route(out, ["-Wl,--stack,1"])
+        [command] = commands
+        return command
+
+    def test_only_the_windows_executable_links_the_icon(self):
+        command = self.link("win32", icons=1)
+        self.assertIn("link-arg=icon.o", command)
+        self.assertIn("link-arg=-Wl,--stack,1", command)
+        for platform in ("linux", "darwin"):
+            with self.subTest(platform):
+                self.assertNotIn("link-arg=icon.o", self.link(platform, icons=0))
+
+    def test_a_windows_executable_without_the_icon_fails_the_build(self):
+        with self.assertRaisesRegex(SystemExit, "without Horizon's icon"):
+            self.link("win32", icons=0)
+
+    @unittest.skipUnless(sys.platform == "win32" and shutil.which("windres") and shutil.which("gcc"),
+                         "requires Windows and MinGW")
+    def test_the_compiled_icon_is_found_in_an_executable(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="with space ")))
+        (root / "main.c").write_text("int main(void) { return 0; }\n")
+        for name, icon in (("plain.exe", []), ("icon.exe", [str(prebuilt_game.icon_object(root))])):
+            subprocess.run(["gcc", str(root / "main.c"), *icon, "-o", str(root / name)], check=True)
+            self.assertEqual(prebuilt_game.icon_count(root / name), len(icon))
 
 
 class ExecutableLinkPolicyTests(unittest.TestCase):
@@ -1112,7 +1157,7 @@ class PublicationInventoryTests(unittest.TestCase):
                     prebuilt_game.tar_xz(out, names, dist / f"{kind}-{target}{suffix}.tar.xz")
             for target, suffix in SDK_LEGS:
                 repack(target, suffix)
-            for name in ("api-source.tar.xz", "build-data.tar.xz", "surface.json"):
+            for name in ("api-source.tar.xz", "build-data.tar.xz", "surface.json", "calls.json"):
                 (dist / name).write_bytes(name.encode())
             def reindex():
                 index = {"build": {"commit": commit}, "package_format": 6, "toolchain": {"rust": "1.99.1"},
